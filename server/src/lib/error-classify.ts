@@ -830,9 +830,11 @@ export function isModelNotFoundError(err: any): boolean {
 // against the MODEL. A 400 only counts with the strong past-tense verdict
 // ("has been suspended/restricted/..."), so the wording of an ordinary
 // payload rejection can never condemn a key.
+//
+// #1139: NavyAI now says "The Free plan is temporarily paused for all users."
 const SUSPENDED_SUBJECT = String.raw`(?:plan|account|subscription|organi[sz]ation|org|(?:api[ _-]?)?key|consumer(?:\s+['"\x60][^'"\x60\s]{1,200}['"\x60])?)`;
 const SUSPENDED_ANY = new RegExp(
-  String.raw`\b${SUSPENDED_SUBJECT}\s+(?:is|has\s+been|was)\s+(?:temporarily\s+|permanently\s+)?(?:disabled|suspended|banned|deactivated)\b` +
+  String.raw`\b${SUSPENDED_SUBJECT}\s+(?:is|has\s+been|was)\s+(?:temporarily\s+|permanently\s+)?(?:disabled|suspended|paused|banned|deactivated)\b` +
   String.raw`|\bapi[ _-]?key\s+(?:suspended|banned|deactivated)\b`,
 );
 const SUSPENDED_STRONG = new RegExp(

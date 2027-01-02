@@ -65,6 +65,11 @@ const SUSPENDED = () => Object.assign(
   new Error('NavyAI API error 403: The Free plan is temporarily disabled due to abuse. You can purchase a plan at [redacted-url] to continue using the API.'),
   { status: 403 },
 );
+// NavyAI's wording since January 2027 (#1139).
+const PAUSED = () => Object.assign(
+  new Error('NavyAI API error 403: The Free plan is temporarily paused for all users.'),
+  { status: 403 },
+);
 // A model-tier 403 behind an otherwise-valid key (#256): stays per-model.
 const TIER_403 = () => Object.assign(
   new Error('Groq API error 403: model llama-guard is not available on the free tier'),
@@ -96,6 +101,7 @@ beforeEach(() => {
 describe('isAccountSuspendedError', () => {
   it('matches the NavyAI plan-disabled 403 and generic account-suspension wording', () => {
     expect(isAccountSuspendedError(SUSPENDED())).toBe(true);
+    expect(isAccountSuspendedError(PAUSED())).toBe(true);
     expect(isAccountSuspendedError(Object.assign(new Error('API error 403: Your account has been suspended'), { status: 403 }))).toBe(true);
     expect(isAccountSuspendedError(new Error('API error 403: account is banned'))).toBe(true);
   });
@@ -104,6 +110,7 @@ describe('isAccountSuspendedError', () => {
     expect(isAccountSuspendedError(TIER_403())).toBe(false);
     expect(isAccountSuspendedError(Object.assign(new Error('Rate limited; note your plan is disabled for bursts'), { status: 429 }))).toBe(false);
     expect(isAccountSuspendedError(Object.assign(new Error('The Free plan is temporarily disabled due to abuse'), { status: 400 }))).toBe(false);
+    expect(isAccountSuspendedError(Object.assign(new Error('Too many requests: your account is paused for 60 seconds'), { status: 429 }))).toBe(false);
   });
 
   it('is not the model-not-found family', () => {
@@ -112,16 +119,16 @@ describe('isAccountSuspendedError', () => {
 });
 
 describe('a suspended account benches the whole key, not one model', () => {
-  it('cools every enabled model of the platform on the failing key for the credit window', () => {
+  it.each([['disabled', SUSPENDED], ['paused', PAUSED]])('cools every enabled model of the platform on the failing key for the credit window (%s)', (_wording, failure) => {
     const state = newFallbackState();
-    recordRetryableFailure(routeFor(models[0], keyA), SUSPENDED(), state);
+    recordRetryableFailure(routeFor(models[0], keyA), failure(), state);
 
     for (const m of models) {
       expect(isOnCooldown(PLATFORM, m.model_id, keyA), m.model_id).toBe(true);
     }
     // Credit-length bench (a day), on the sibling models too, not the 90s
     // transient or the per-model tier window.
-    expect(cooldownDecisionForError(routeFor(models[0], keyA), SUSPENDED()).source).toBe('credit');
+    expect(cooldownDecisionForError(routeFor(models[0], keyA), failure()).source).toBe('credit');
     const cds = getActiveCooldownsForKeys([keyA]).get(keyA) ?? [];
     const sibling = cds.find(c => c.modelId === models[1].model_id);
     expect(sibling).toBeDefined();

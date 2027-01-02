@@ -1672,13 +1672,17 @@ export function accountRefusedBody(refusals: readonly string[]): ExhaustionBody 
     return `${provider} says: "${reason}"`;
   });
   const extra = refusals.length - quotes.length;
+  // A suspended or paused plan (#1139) often asks for nothing: only the provider can end it.
+  const next = refusals.every(text => isAccountSuspendedError({ message: text }))
+    ? 'When the provider allows it again, reset'
+    : 'Do what the provider asks, then reset';
   return {
     kind: 'account_refused',
     status: ACCOUNT_REFUSED_STATUS,
     type: 'permission_error',
     code: 'provider_account_action_required',
     message: `The provider refuses this account or plan, so a retry does not help. ${quotes.join(' ')}` +
-      `${extra > 0 ? ` (+${extra} more)` : ''} Do what the provider asks, then reset the cooldown under ` +
+      `${extra > 0 ? ` (+${extra} more)` : ''} ${next} the cooldown under ` +
       'Router pressure on the Models page to use the model at once, or pick another model.',
   };
 }
@@ -1692,10 +1696,26 @@ interface RefusedAttempt {
 
 const routeKey = (r: PausedRoute): string => `${r.platform}:${r.modelId}:${r.keyId}`;
 
+/** "navy/model: provider ruled out earlier this request": among refusals, a suspended account. */
+const SKIPPED_PROVIDER_LINE = /^([^/]+)\/(.+): provider ruled out earlier this request$/;
+
+/** Every key that could serve a model the request skipped together with its
+ *  provider. One that is not suspended can still answer the next request. */
+function skippedProviderRoutes(diagnostics: readonly string[]): PausedRoute[] {
+  const findModels = getDb().prepare('SELECT id FROM models WHERE platform = ? AND model_id = ? AND enabled = 1');
+  return diagnostics.flatMap(line => {
+    const [, platform, modelId] = SKIPPED_PROVIDER_LINE.exec(line) ?? [];
+    if (!platform) return [];
+    return (findModels.all(platform, modelId) as { id: number }[])
+      .flatMap(({ id }) => routableKeyIdsForModel(id))
+      .map(keyId => ({ platform, modelId, keyId }));
+  });
+}
+
 /** A diagnostics line that waiting cannot change, as long as its cooldowns turn
  *  out to be refusals. Our own rate windows and caps never pass. */
 function hasNothingToWaitFor(line: string): boolean {
-  if (line.endsWith(': ruled out earlier this request')) return true;
+  if (line.endsWith(': ruled out earlier this request') || SKIPPED_PROVIDER_LINE.test(line)) return true;
   const reasons = /key\(s\) — (.*)$/.exec(line)?.[1];
   if (reasons?.split(', ').every(r => /^(?:cooldown|already-failed-this-request|no-resolved-provider|decrypt-error):\d+$/.test(r))) return true;
   return ['config', 'too_large', 'no_vision', 'no_tools', 'no_structured'].includes(classifyRoutingDiagLine(line));
@@ -1716,6 +1736,7 @@ function refusalsBehindDeadEnd(routeErr: any, attempts: readonly RefusedAttempt[
     // one of those may be on a better plan.
     ...attempts.flatMap(({ modelDbId, route }) =>
       routableKeyIdsForModel(modelDbId).map(keyId => ({ platform: route.platform, modelId: route.modelId, keyId }))),
+    ...skippedProviderRoutes(routeErr.diagnostics),
     ...(routeErr.pausedRoutes ?? []),
   ];
   const reasons = new Set<string>();
@@ -2219,7 +2240,7 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
         );
         return;
       }
-      const refusals = attempts.every(a => a.errorClass === 'account_refused')
+      const refusals = refusedAttempts.length === attempts.length
         ? refusalsBehindDeadEnd(routeErr, refusedAttempts)
         : null;
       let exhaustion = refusals
@@ -2535,11 +2556,14 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
           console.warn(`[FallbackLoop] ${route.platform}/${route.modelId}: in-band provider error after ${((Date.now() - attemptStartedAt) / 1000).toFixed(1)}s silent — benching the route ${Math.round(TRUNCATION_BENCH_MS / 1000)}s (#1218 Gap 3)`);
         }
         const errorClass = classifyAttemptError(err);
-        if (errorClass === 'account_refused') {
+        const reason = sanitizeProviderErrorMessage(err?.message);
+        // A suspended account (#1139) is judged on the logged text as well, like
+        // a refused one, so that the next request gives the same answer.
+        if (errorClass === 'account_refused' || (errorClass === 'forbidden' && isAccountSuspendedError({ message: reason }))) {
           refusedAttempts.push({
             modelDbId: route.modelDbId,
             route: { platform: route.platform, modelId: route.modelId, keyId: route.keyId },
-            reason: sanitizeProviderErrorMessage(err?.message),
+            reason,
           });
         }
         attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass });

@@ -4,7 +4,7 @@ import { getDb, getSetting, setSetting } from '../db/index.js';
 import { isLoopbackOrPrivateUrl } from '../lib/url-guard.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
-import { INPUT_TOKEN_CAP, isAccountRefusalError, isBodySizeLimitMessage } from '../lib/error-classify.js';
+import { INPUT_TOKEN_CAP, isAccountRefusalError, isAccountSuspendedError, isBodySizeLimitMessage } from '../lib/error-classify.js';
 
 interface Window {
   timestamps: number[];
@@ -1824,27 +1824,33 @@ const REFUSAL_LOG_AFTER_MS = 1_000;
  * reason comes from the request-log row of the failure that set it: that row is
  * persisted like the bench is, and already redacted. When the row is gone
  * (pruned), the bench reads as an ordinary cooldown.
+ *
+ * A suspended account (#1139) has a 'credit' bench on every model of the key,
+ * set by one failure, so its row can be the one of another model.
  */
 export function getAccountRefusal(platform: string, modelId: string, keyId: number, now = Date.now()): string | null {
   return withDb(db => {
     const bench = db.prepare(`
-      SELECT set_at_ms FROM rate_limit_cooldowns
-       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ? AND source = 'tier'
-    `).get(platform, modelId, keyId, now) as { set_at_ms: number | null } | undefined;
+      SELECT set_at_ms, source FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ? AND source IN ('tier', 'credit')
+    `).get(platform, modelId, keyId, now) as { set_at_ms: number | null; source: CooldownSource } | undefined;
     if (bench?.set_at_ms == null) return null;
+    const wholeKey = bench.source === 'credit';
     const logTime = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
     // The unary + keeps SQLite on the created_at index: the window is a few
     // rows, a key's or a platform's whole history is not.
     const rows = db.prepare(`
       SELECT error FROM requests
        WHERE created_at BETWEEN ? AND ?
-         AND +platform = ? AND model_id = ? AND +key_id = ? AND status = 'error'
+         AND +platform = ? AND (? OR model_id = ?) AND +key_id = ? AND status = 'error'
        ORDER BY id DESC
     `).all(
       logTime(bench.set_at_ms - REFUSAL_LOG_BEFORE_MS), logTime(bench.set_at_ms + REFUSAL_LOG_AFTER_MS),
-      platform, modelId, keyId,
+      platform, wholeKey ? 1 : 0, modelId, keyId,
     ) as { error: string | null }[];
-    return rows.find(row => isAccountRefusalError({ status: 403, message: row.error }))?.error ?? null;
+    return rows.find(row => wholeKey
+      ? isAccountSuspendedError({ message: row.error })
+      : isAccountRefusalError({ status: 403, message: row.error }))?.error ?? null;
   }) ?? null;
 }
 
