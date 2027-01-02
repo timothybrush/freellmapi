@@ -31,6 +31,12 @@ describe('HEALTH_CHECK_INTERVAL_MS env (#1593)', () => {
     expect(m.nextHealthCheckDelayMs(() => 0.5)).toBe(1_800_000);
   });
 
+  it('honours a cadence above the hour that a saved time per provider uses (#2752)', async () => {
+    vi.stubEnv('HEALTH_CHECK_INTERVAL_MS', '21600000'); // 6 h
+    const m = await loadHealth();
+    expect(m.nextHealthCheckDelayMs(() => 0.5)).toBe(21_600_000);
+  });
+
   it('honours a faster cadence down to the 60s floor', async () => {
     vi.stubEnv('HEALTH_CHECK_INTERVAL_MS', '60000');
     const m = await loadHealth();

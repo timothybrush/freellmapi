@@ -12,30 +12,22 @@ import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { providerLog } from '../lib/server-logs.js';
 import { triggerBuiltinModelDiscovery } from './builtin-model-discovery.js';
 import { probeCustomDecisionEndpoint } from './decision.js';
+import {
+  CHECKS_OFF,
+  ERROR_RECHECK_MS,
+  HEALTH_CHECK_INTERVAL_MS,
+  getHealthCheckIntervals,
+  healthCheckIntervalFor,
+  healthPassIntervalMs,
+} from './health-intervals.js';
 
-const DEFAULT_CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-// Floor of 60s: a misconfigured tiny interval turns the health pass into a
-// self-inflicted abuse-shaped flood, which is the exact traffic #553/#1599 are
-// about. Anything below the floor falls back to the default.
-const MIN_CHECK_INTERVAL_MS = 60 * 1000;
 const CONSECUTIVE_FAILURES_TO_DISABLE = 3;
 const DEFAULT_HEALTH_CHECK_CONCURRENCY = 8;
 const DEFAULT_MIN_SPACING_MS = 1000;
 
 /** Base cadence of the scheduled pass (jittered per run, see
- *  nextHealthCheckDelayMs), tunable via HEALTH_CHECK_INTERVAL_MS (#1593):
- *  fleets on providers that dislike frequent key checks
- *  want a slower pass; a fresh install being shaken out wants a faster one.
- *  Read once at module load — the scheduler re-arms from the same constant. */
-function getCheckIntervalMs(): number {
-  const n = positiveIntEnv(process.env.HEALTH_CHECK_INTERVAL_MS, DEFAULT_CHECK_INTERVAL_MS);
-  return n < MIN_CHECK_INTERVAL_MS ? DEFAULT_CHECK_INTERVAL_MS : n;
-}
-const CHECK_INTERVAL_MS = getCheckIntervalMs();
-
-/** Base cadence of the scheduled pass (jittered per run, see
- *  nextHealthCheckDelayMs). Exported for tests. */
-export const HEALTH_CHECK_INTERVAL_MS = CHECK_INTERVAL_MS;
+ *  nextHealthCheckDelayMs). Re-exported for tests. */
+export { HEALTH_CHECK_INTERVAL_MS };
 
 // Jitter applied to every scheduled interval, ±20% (4–6 minutes). Two gateways
 // started by the same deploy — or one gateway restarted on a cron — otherwise
@@ -48,18 +40,20 @@ const CHECK_INTERVAL_JITTER = 0.2;
 // traffic #553 is about. Capped at 70% of the configured interval so a faster
 // HEALTH_CHECK_INTERVAL_MS can never skip a whole pass' worth of keys (the
 // invariant nextHealthCheckDelayMs asserts).
-export const RECENT_CHECK_SKIP_MS = Math.min(3.5 * 60 * 1000, CHECK_INTERVAL_MS * 0.7);
+const recentCheckSkipMs = (intervalMs: number): number => Math.min(3.5 * 60 * 1000, intervalMs * 0.7);
+export const RECENT_CHECK_SKIP_MS = recentCheckSkipMs(HEALTH_CHECK_INTERVAL_MS);
 
 // #1599: how often the scheduled pass re-asks about a key parked at 'error' on
 // a provider that must not be polled (supportsKeyPolling === false). Healthy
 // and invalid keys on those providers are never re-validated on a schedule.
-export const NO_POLL_ERROR_REPROBE_MS = 60 * 60 * 1000;
+export const NO_POLL_ERROR_REPROBE_MS = ERROR_RECHECK_MS;
 
 // Wall-clock ceiling for one pass. Per-provider spacing is compressed rather
 // than allowed to push a pass past this, so a large fleet still finishes well
 // inside the interval it is scheduled on and the dashboard never shows
 // statuses from two passes ago.
-export const HEALTH_PASS_TIME_BUDGET_MS = CHECK_INTERVAL_MS / 2;
+const passTimeBudgetMs = (passIntervalMs: number): number => passIntervalMs / 2;
+export const HEALTH_PASS_TIME_BUDGET_MS = passTimeBudgetMs(HEALTH_CHECK_INTERVAL_MS);
 
 /** Parallel key probes per health pass. Tunable because the right number depends
  *  on how many keys share one provider; 0 or a bad value falls back to the default. */
@@ -478,6 +472,8 @@ export async function probeKeyValidity(keyId: number): Promise<KeyProbeOutcome> 
     // #1599: the probe would be the same empty search the health pass no
     // longer sends on a schedule; let the cooldown run out instead.
     if (provider.supportsKeyPolling === false) return 'error';
+    // #2752: nor when the user wants this provider checked only on a click.
+    if (healthCheckIntervalFor(row.platform) === CHECKS_OFF) return 'error';
 
     const apiKey = decrypt(row.encrypted_key, row.iv, row.auth_tag);
     // Same reasoning as checkKeyHealth: probe through the key's own proxy (#590).
@@ -661,16 +657,31 @@ async function runHealthPass(opts: HealthPassOptions): Promise<HealthPassResult>
 
   const skippedKeyIds: number[] = [];
   const skipMs = opts.force ? 0 : getValidationRateLimitSkipMs();
+  const intervals = getHealthCheckIntervals();
+  const passIntervalMs = healthPassIntervalMs(intervals);
   const due = rows.filter(row => {
     // #1599: a provider whose key check is an empty search gets one check per
     // new key, not one every pass. Applies to forced automatic passes too.
-    if (!opts.manual && resolveProvider(row.platform as Platform, row.base_url)?.supportsKeyPolling === false) {
-      const floorMs = row.status === 'error' ? NO_POLL_ERROR_REPROBE_MS : Infinity;
+    // #2752: so does a provider that the user wants checked only on a click.
+    const noPolling = resolveProvider(row.platform as Platform, row.base_url)?.supportsKeyPolling === false;
+    const intervalMs = noPolling ? CHECKS_OFF : healthCheckIntervalFor(row.platform, intervals);
+    if (!opts.manual && intervalMs === CHECKS_OFF) {
+      const floorMs = row.status === 'error' ? NO_POLL_ERROR_REPROBE_MS - passIntervalMs / 2 : Infinity;
       if (row.age_ms !== null && row.age_ms < floorMs) {
         skippedKeyIds.push(row.id);
         return false;
       }
       return true;
+    }
+    // #2752: a provider with a longer time than the pass waits for its own turn,
+    // in the forced pass after a wake too. Half a pass early rather than most of
+    // a pass late. A failed key waits an hour at most, and not after a wake.
+    if (!opts.manual && intervalMs > passIntervalMs && row.age_ms !== null) {
+      const waitMs = row.status !== 'error' ? intervalMs : opts.force ? 0 : Math.min(intervalMs, ERROR_RECHECK_MS);
+      if (row.age_ms < waitMs - passIntervalMs / 2) {
+        skippedKeyIds.push(row.id);
+        return false;
+      }
     }
     if (opts.force) return true;
     // A key the provider just rate-limited stays out until the skip window
@@ -685,7 +696,7 @@ async function runHealthPass(opts: HealthPassOptions): Promise<HealthPassResult>
     // (the router writes that status, and last_checked_at with it), so it is
     // never skipped — it is the one key whose verdict is worth re-asking for.
     if (row.status === 'error') return true;
-    if (row.age_ms !== null && row.age_ms < RECENT_CHECK_SKIP_MS) {
+    if (row.age_ms !== null && row.age_ms < recentCheckSkipMs(intervalMs)) {
       skippedKeyIds.push(row.id);
       return false;
     }
@@ -705,7 +716,7 @@ async function runHealthPass(opts: HealthPassOptions): Promise<HealthPassResult>
   const requestedSpacing = opts.minSpacingMs ?? getMinSpacingMs();
   const spacingMs = opts.force || largestBucket < 2
     ? 0
-    : Math.min(requestedSpacing, Math.floor(HEALTH_PASS_TIME_BUDGET_MS / (largestBucket - 1)));
+    : Math.min(requestedSpacing, Math.floor(passTimeBudgetMs(passIntervalMs) / (largestBucket - 1)));
 
   console.log(
     `[Health] Checking ${queue.length} keys` +
@@ -754,36 +765,49 @@ async function runHealthPass(opts: HealthPassOptions): Promise<HealthPassResult>
 /** Delay until the next scheduled pass: the base interval ±20%, so restarts and
  *  co-deployed gateways don't stay phase-locked on the same providers. */
 export function nextHealthCheckDelayMs(jitter: () => number = Math.random): number {
-  return Math.round(CHECK_INTERVAL_MS * (1 + (jitter() * 2 - 1) * CHECK_INTERVAL_JITTER));
+  return Math.round(healthPassIntervalMs() * (1 + (jitter() * 2 - 1) * CHECK_INTERVAL_JITTER));
 }
 
 let cancelHealthCheck: (() => void) | null = null;
 let healthCheckerRunning = false;
+/** Arms the next pass; replaces a timer that is already armed. */
+let armNextHealthCheck: (() => void) | null = null;
 
 export function startHealthChecker(scheduler: Scheduler): void {
   if (healthCheckerRunning) return;
   healthCheckerRunning = true;
   console.log(
-    `[Health] Starting health checker (every ~${CHECK_INTERVAL_MS / 1000}s ±${CHECK_INTERVAL_JITTER * 100}%)`,
+    `[Health] Starting health checker (every ~${healthPassIntervalMs() / 1000}s ±${CHECK_INTERVAL_JITTER * 100}%)`,
   );
   // Self-rescheduling one-shot timers rather than a fixed interval: each pass
   // picks its own jittered delay (see nextHealthCheckDelayMs), and the next one
   // is only armed once the current pass has finished.
+  let armed = 0;
   const scheduleNext = (): void => {
+    const mine = ++armed;
+    cancelHealthCheck?.();
     cancelHealthCheck = scheduler.after(nextHealthCheckDelayMs(), async () => {
       try {
         await checkAllKeys();
       } catch (err) {
         console.error('[Health] Check failed:', err);
       }
-      if (healthCheckerRunning) scheduleNext();
+      // A time changed while this pass ran: that already armed the next one.
+      if (healthCheckerRunning && mine === armed) scheduleNext();
     });
   };
+  armNextHealthCheck = scheduleNext;
   scheduleNext();
+}
+
+/** Use changed check times now, not only after the timer that is already armed (#2752). */
+export function rescheduleHealthChecker(): void {
+  if (healthCheckerRunning) armNextHealthCheck?.();
 }
 
 export function stopHealthChecker(): void {
   healthCheckerRunning = false;
+  armNextHealthCheck = null;
   if (cancelHealthCheck) {
     cancelHealthCheck();
     cancelHealthCheck = null;

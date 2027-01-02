@@ -17,7 +17,7 @@ import {
   DropdownMenuItem,
   DropdownMenuCheckboxItem,
 } from '@/components/ui/dropdown-menu'
-import { Check, ChevronDown, Copy, ExternalLink, FlaskConical, KeyRound, Layers, Link2, ListFilter, ListPlus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Zap } from 'lucide-react'
+import { Check, ChevronDown, Clock, Copy, ExternalLink, FlaskConical, KeyRound, Layers, Link2, ListFilter, ListPlus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Zap } from 'lucide-react'
 import type { ApiKey, ApiKeyModel, Platform } from '../../../../shared/types'
 import { formatSqliteUtcToLocalTime } from '@/lib/utils'
 import { useI18n } from '@/i18n'
@@ -45,6 +45,7 @@ import { EditKeyDialog } from './edit-key-dialog'
 import { EditModelsDialog } from './edit-models-dialog'
 import { ModelScopeDialog } from './model-scope-dialog'
 import { TestModelsDialog } from './test-models-dialog'
+import { KeyCheckTimesDialog } from './key-check-times-dialog'
 import { AddModelDialog } from './add-model-dialog'
 import { groupHandle } from '@/lib/endpoint-groups'
 import { invalidateSearchQueries, SEARCH_PROVIDERS, isSearchPlatform } from '@/lib/search'
@@ -90,6 +91,7 @@ export function ProviderList({ onAddKey }: { onAddKey: (platform?: Platform) => 
   // Explicit user open/closed overrides per provider group; absent = default.
   const [groupOverrides, setGroupOverrides] = useState<Map<string, boolean>>(new Map())
   const [search, setSearch] = useState('')
+  const [checkTimesOpen, setCheckTimesOpen] = useState(false)
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   // Custom endpoint whose model list is being fetched (#488) — relays change
   // what they serve constantly, so this is a repeat action, not a one-off.
@@ -494,7 +496,12 @@ export function ProviderList({ onAddKey }: { onAddKey: (platform?: Platform) => 
         <span className="text-xs text-muted-foreground tabular-nums">
           {t('keys.providerCountSummary', { providers: totalProviders, keys: totalKeys })}
         </span>
+        <Button variant="ghost" size="sm" onClick={() => setCheckTimesOpen(true)}>
+          <Clock className="size-3.5" />
+          {t('keys.checkTimes')}
+        </Button>
       </div>
+      {checkTimesOpen && <KeyCheckTimesDialog keys={keys} onOpenChange={setCheckTimesOpen} />}
 
       {visibleGroups.length === 0 ? (
         <EmptyState title={t('keys.noFilterMatch')} />

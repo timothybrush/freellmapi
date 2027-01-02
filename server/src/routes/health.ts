@@ -1,7 +1,9 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import type { Request, Response } from 'express';
 import { getDb, isKeyStoreDecryptable } from '../db/index.js';
-import { checkKeyHealth, checkAllKeys, pollKeyQuota, supportsQuotaPolling, visibleHealthError } from '../services/health.js';
+import { checkKeyHealth, checkAllKeys, pollKeyQuota, rescheduleHealthChecker, supportsQuotaPolling, visibleHealthError } from '../services/health.js';
+import { getHealthCheckIntervals, isCheckInterval, updateHealthCheckIntervals } from '../services/health-intervals.js';
 import { getDegradationStatus } from '../services/degradation.js';
 import { runModelProbePass } from '../services/model-probe.js';
 import { hasProvider, resolveProvider } from '../providers/index.js';
@@ -83,6 +85,49 @@ healthRouter.post('/check/:keyId', async (req: Request, res: Response) => {
 healthRouter.post('/check-all', async (_req: Request, res: Response) => {
   await checkAllKeys({ force: true, manual: true });
   res.json({ success: true });
+});
+
+// How often the keys of each provider are checked (#2752). `neverPolled` names
+// the providers of stored keys that are not checked on a schedule at all, so
+// that the dashboard does not offer a time for them.
+function checkIntervalsBody() {
+  const stored = getDb().prepare('SELECT DISTINCT platform, base_url FROM api_keys').all() as { platform: string; base_url: string | null }[];
+  const neverPolled = stored.filter(row => {
+    const provider = resolveProvider(row.platform as Platform, row.base_url);
+    return provider?.supportsKeyPolling === false || provider?.supportsKeyValidation === false;
+  });
+  return { ...getHealthCheckIntervals(), neverPolled: [...new Set(neverPolled.map(row => row.platform))] };
+}
+
+healthRouter.get('/check-intervals', (_req: Request, res: Response) => {
+  res.json(checkIntervalsBody());
+});
+
+const checkIntervalSchema = z.number().refine(isCheckInterval, {
+  message: 'A check time must be 0 (only on a click) or between 60000 and 604800000 ms',
+}).nullable();
+const checkIntervalsSchema = z.object({
+  defaultMs: checkIntervalSchema.optional(),
+  platforms: z.record(
+    z.string().refine(p => p === 'custom' || hasProvider(p as Platform), { message: 'Unknown provider' }),
+    checkIntervalSchema,
+  ).optional(),
+}).strict();
+
+healthRouter.put('/check-intervals', (req: Request, res: Response) => {
+  const parsed = checkIntervalsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        message: `Invalid check times: ${parsed.error.issues.map(issue => issue.message).join(', ')}`,
+        type: 'invalid_request_error',
+      },
+    });
+    return;
+  }
+  updateHealthCheckIntervals(parsed.data);
+  rescheduleHealthChecker();
+  res.json(checkIntervalsBody());
 });
 
 // Poll one key's provider-reported balance now (#1403). The health pass only
